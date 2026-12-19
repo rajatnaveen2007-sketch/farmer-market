@@ -7,7 +7,8 @@ const path = require("path");
 const crypto = require("crypto");
 
 const PORT = process.env.PORT || 3000;
-const PASSWORD = process.env.SELLER_PASSWORD || "farmer123";
+// Sellers must enter this access code when they create a seller account.
+const SELLER_CODE = process.env.SELLER_CODE || process.env.SELLER_PASSWORD || "farmer123";
 const FILE = path.join(__dirname, "data.json");
 
 function seed() {
@@ -35,15 +36,34 @@ function save() {
   fs.writeFileSync(FILE + ".tmp", JSON.stringify(db, null, 2));
   fs.renameSync(FILE + ".tmp", FILE);
 }
+db.users ||= [];
+db.nextOrder ||= 1001;
 
 const text = (v, max = 80) => String(v ?? "").replace(/[<>]/g, "").trim().slice(0, max);
 const fail = (res, code, msg) => res.status(code).json({ error: msg });
 
-function isSeller(req) {
-  const a = Buffer.from(String(req.get("x-seller-password") || "")), b = Buffer.from(PASSWORD);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+// ---------- accounts and sessions ----------
+const sessions = new Map();          // token -> { uid, exp }  (kept in memory)
+const fails = new Map();             // email -> failed login counter
+const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 64).toString("hex");
+const publicUser = u => ({ id: u.id, role: u.role, name: u.name, email: u.email });
+const tokenOf = req => ((req.get("authorization") || "").match(/^Bearer (\w+)$/) || [])[1];
+function startSession(u) {
+  const t = crypto.randomBytes(24).toString("hex");
+  sessions.set(t, { uid: u.id, exp: Date.now() + 7 * 864e5 });
+  return t;
 }
-const seller = (req, res, next) => (isSeller(req) ? next() : fail(res, 401, "Wrong or missing seller password"));
+function currentUser(req) {
+  const s = sessions.get(tokenOf(req));
+  return s && s.exp > Date.now() ? db.users.find(u => u.id === s.uid) || null : null;
+}
+const need = role => (req, res, next) => {
+  const u = currentUser(req);
+  if (!u) return fail(res, 401, "Please log in");
+  if (u.role !== role) return fail(res, 403, `This needs a ${role} account`);
+  req.user = u; next();
+};
+const seller = need("seller"), buyer = need("buyer");
 
 const app = express();
 app.use(express.json({ limit: "50kb" }));
@@ -51,7 +71,33 @@ app.use(express.static(path.join(__dirname, "public")));
 
 // ---------- public data ----------
 app.get("/api/data", (req, res) => res.json({ markets: db.markets, farmers: db.farmers, items: db.items }));
-app.post("/api/seller/login", seller, (req, res) => res.json({ ok: true }));
+
+// ---------- sign up, log in, log out ----------
+app.post("/api/signup", (req, res) => {
+  const role = req.body.role, name = text(req.body.name, 40), email = text(req.body.email, 80).toLowerCase();
+  const pw = String(req.body.password || "");
+  if (!["buyer", "seller"].includes(role)) return fail(res, 400, "Choose buyer or seller");
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail(res, 400, "Enter your name and a valid email");
+  if (pw.length < 6 || pw.length > 100) return fail(res, 400, "Password must be 6 to 100 characters");
+  if (role === "seller" && req.body.code !== SELLER_CODE) return fail(res, 403, "Wrong seller access code");
+  if (db.users.some(u => u.email === email)) return fail(res, 409, "An account with this email already exists");
+  const salt = crypto.randomBytes(16).toString("hex");
+  const user = { id: db.nextId++, role, name, email, salt, hash: hashPw(pw, salt) };
+  db.users.push(user); save();
+  res.status(201).json({ token: startSession(user), user: publicUser(user) });
+});
+app.post("/api/login", (req, res) => {
+  const email = text(req.body.email, 80).toLowerCase(), f = fails.get(email) || { n: 0, until: 0 };
+  if (f.until > Date.now()) return fail(res, 429, "Too many attempts. Try again in a minute");
+  const u = db.users.find(x => x.email === email);
+  const ok = u && crypto.timingSafeEqual(Buffer.from(hashPw(String(req.body.password || ""), u.salt), "hex"), Buffer.from(u.hash, "hex"));
+  if (!ok) { f.n++; if (f.n >= 5) { f.n = 0; f.until = Date.now() + 60000; } fails.set(email, f); return fail(res, 401, "Wrong email or password"); }
+  fails.delete(email);
+  if (req.body.role && req.body.role !== u.role) return fail(res, 403, `This is a ${u.role} account. Choose "${u.role}" to log in`);
+  res.json({ token: startSession(u), user: publicUser(u) });
+});
+app.get("/api/me", (req, res) => { const u = currentUser(req); u ? res.json(publicUser(u)) : fail(res, 401, "Not logged in"); });
+app.post("/api/logout", (req, res) => { sessions.delete(tokenOf(req)); res.json({ ok: true }); });
 
 // ---------- produce (seller) ----------
 app.post("/api/items", seller, (req, res) => {
@@ -111,10 +157,10 @@ function changeStatus(order, status) {
   order.status = status;
   save();
 }
-app.post("/api/orders", (req, res) => {          // buyers, no login
-  const name = text(req.body.name, 40), phone = text(req.body.phone, 20);
+app.post("/api/orders", buyer, (req, res) => {   // buyers must be logged in
+  const name = text(req.body.name, 40) || req.user.name, phone = text(req.body.phone, 20);
   const lines = Array.isArray(req.body.lines) ? req.body.lines.slice(0, 50) : [];
-  if (!name || !/^[0-9+() -]{5,20}$/.test(phone) || !lines.length) return fail(res, 400, "Enter your name, a valid phone number and at least one item");
+  if (!/^[0-9+() -]{5,20}$/.test(phone) || !lines.length) return fail(res, 400, "Enter a valid phone number and at least one item");
   const want = new Map();
   for (const l of lines) {
     const q = Math.floor(Number(l.q));
@@ -125,17 +171,14 @@ app.post("/api/orders", (req, res) => {          // buyers, no login
     const it = db.items.find(x => x.id === id);
     if (it.n < q) return fail(res, 409, `Only ${it.n} ${it.u} of ${it.p} left`);
   }
-  const order = { id: db.nextOrder++, code: crypto.randomBytes(4).toString("hex"), name, phone, status: "Placed", time: new Date().toISOString(),
+  const order = { id: db.nextOrder++, uid: req.user.id, name, phone, status: "Placed", time: new Date().toISOString(),
     lines: [...want].map(([id, q]) => { const it = db.items.find(x => x.id === id); it.n -= q; return { p: it.p, f: it.f, u: it.u, c: it.c, q }; }) };
-  order.total = order.lines.reduce((s, l) => s + l.q * l.c, 0);
+  order.total = order.lines.reduce((t, l) => t + l.q * l.c, 0);
   db.orders.push(order); save();
-  res.status(201).json({ id: order.id, code: order.code });
+  res.status(201).json({ id: order.id });
 });
 app.get("/api/orders", seller, (req, res) => res.json(db.orders.slice().reverse()));
-app.get("/api/orders/mine", (req, res) => {       // a buyer sees only orders whose secret code they hold
-  const codes = String(req.query.codes || "").split(",").slice(0, 50);
-  res.json(db.orders.filter(o => codes.includes(o.code)).reverse());
-});
+app.get("/api/orders/mine", buyer, (req, res) => res.json(db.orders.filter(o => o.uid === req.user.id).reverse()));
 app.put("/api/orders/:id/status", seller, (req, res) => {
   const o = db.orders.find(x => x.id === +req.params.id), s = req.body.status;
   const next = { Placed: ["Confirmed", "Cancelled"], Confirmed: ["Ready", "Cancelled"], Ready: ["Collected", "Cancelled"] };
@@ -143,9 +186,9 @@ app.put("/api/orders/:id/status", seller, (req, res) => {
   if (!(next[o.status] || []).includes(s)) return fail(res, 400, `Cannot change ${o.status} to ${s}`);
   changeStatus(o, s); res.json(o);
 });
-app.put("/api/orders/:id/cancel", (req, res) => {  // buyer cancels own order while still Placed
+app.put("/api/orders/:id/cancel", buyer, (req, res) => {   // a buyer cancels their own order while it is still Placed
   const o = db.orders.find(x => x.id === +req.params.id);
-  if (!o || o.code !== req.body.code) return fail(res, 404, "Order not found");
+  if (!o || o.uid !== req.user.id) return fail(res, 404, "Order not found");
   if (o.status !== "Placed") return fail(res, 400, "Only new orders can be cancelled");
   changeStatus(o, "Cancelled"); res.json(o);
 });
